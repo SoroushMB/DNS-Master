@@ -62,6 +62,7 @@ pub struct App {
 
     // Plumbing.
     pub should_quit: bool,
+    pub pending_apply: bool,
     pub status_message: Option<(String, bool)>, // (message, is_error)
     pub tick_count: u64,
     pub tx: Option<tokio::sync::mpsc::Sender<Command>>,
@@ -105,6 +106,7 @@ impl App {
             table_viewport: 0,
             export_path: None,
             should_quit: false,
+            pending_apply: false,
             status_message: None,
             tick_count: 0,
             tx: None,
