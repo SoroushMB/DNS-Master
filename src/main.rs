@@ -332,17 +332,42 @@ async fn run_tui(mut app: App) -> Result<()> {
         let _ = tx.send(Command::Stop).await;
     }
 
-    disable_raw_mode()?;
+    suspend_tui(&mut terminal)?;
+
+    if let Err(err) = res {
+        eprintln!("Error: {err:?}");
+    }
+    Ok(())
+}
+
+/// Temporarily restore cooked terminal mode (leaving alternate screen and
+/// disabling mouse capture) so interactive child processes like `sudo` can
+/// read passwords without raw-mode/mouse-escape interference.
+fn suspend_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture
     )?;
-    terminal.show_cursor()?;
-
-    if let Err(err) = res {
-        eprintln!("Error: {err:?}");
+    // Drain any buffered mouse/key events emitted before capture was disabled
+    // so they cannot leak into an interactive child prompt (e.g. `sudo`).
+    while event::poll(Duration::ZERO)? {
+        let _ = event::read()?;
     }
+    disable_raw_mode()?;
+    terminal.show_cursor()?;
+    Ok(())
+}
+
+/// Re-enter the TUI after a suspended child process finishes.
+fn resume_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    )?;
+    terminal.clear()?;
     Ok(())
 }
 
@@ -385,6 +410,16 @@ async fn run_app(
             handle_key(app, key);
             if app.should_quit {
                 return Ok(());
+            }
+            if app.pending_apply {
+                app.pending_apply = false;
+                if app.best().is_some() {
+                    suspend_tui(terminal)?;
+                    app.apply_best();
+                    resume_tui(terminal)?;
+                } else {
+                    app.apply_best();
+                }
             }
         }
         app.pump_results();
@@ -435,7 +470,7 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) {
             KeyCode::Char('r') => app.rerun(),
             KeyCode::Char('s') => app.cycle_sort_column(),
             KeyCode::Char('d') => app.toggle_sort_direction(),
-            KeyCode::Char('a') => app.apply_best(),
+            KeyCode::Char('a') => app.pending_apply = true,
             KeyCode::Char('e') => app.export_results(),
             KeyCode::Char('h') => app.reset_to_home(),
             KeyCode::Up | KeyCode::Left => app.scroll_table(-1),
@@ -513,5 +548,30 @@ mod tests {
         );
         assert_eq!(app.state, AppState::Home);
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn apply_key_defers_to_event_loop() {
+        let mut app = app_on(AppState::Results);
+        let ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+        app.results.push(engine::TestResult {
+            meta: engine::TargetMeta::custom(ip),
+            dns: dns_utils::DnsTestResult {
+                ip,
+                latency: Some(Duration::from_millis(10)),
+                download_speed_mbps: Some(50.0),
+                error: None,
+            },
+            probes: Vec::new(),
+        });
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert!(app.pending_apply);
+        assert!(
+            app.status_message.is_none(),
+            "handle_key must defer apply_best to the event loop instead of running it synchronously"
+        );
     }
 }
